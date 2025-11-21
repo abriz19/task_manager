@@ -1,95 +1,142 @@
+// data/task_service.go
 package data
 
 import (
+	"context"
 	"errors"
-	"strings"
-	"sync"
+	"os"
 	"task_manager/models"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 var (
-	tasks  = []models.Task{}
-	mu     = &sync.Mutex{}
-	nextID = 1
+	client   *mongo.Client
+	taskColl *mongo.Collection
+	ctx      = context.TODO()
 )
 
-// GetAllTasks returns a copy of all tasks
-func GetAllTasks() []models.Task {
-	mu.Lock()
-	defer mu.Unlock()
-	return append([]models.Task{}, tasks...)
-}
-
-func GetTaskByID(id int) (models.Task, error) {
-	mu.Lock()
-	defer mu.Unlock()
-	for _, t := range tasks {
-		if t.ID == id {
-			return t, nil
-		}
+func ConnectDB(uri string) error {
+	clientOptions := options.Client().ApplyURI(uri)
+	c, err := mongo.Connect(ctx, clientOptions)
+	if err != nil {
+		return err
 	}
-	return models.Task{}, errors.New("task not found")
+
+	err = c.Ping(ctx, nil)
+	if err != nil {
+		return err
+	}
+
+	client = c
+	taskColl = client.Database(os.Getenv("DB_NAME")).Collection("tasks")
+	return nil
 }
 
-// Adds a new task to the in-memory store
-func CreateTask(title, desc, due, status string) models.Task {
-	mu.Lock()
-	defer mu.Unlock()
+func DisconnectDB() {
+	if client != nil {
+		client.Disconnect(ctx)
+	}
+}
 
-	if strings.TrimSpace(status) == "" {
+func GetAllTasks() ([]models.Task, error) {
+	var tasks []models.Task
+	cursor, err := taskColl.Find(ctx, bson.M{})
+	if err != nil {
+		return nil, err
+	}
+	defer cursor.Close(ctx)
+
+	if err = cursor.All(ctx, &tasks); err != nil {
+		return nil, err
+	}
+	return tasks, nil
+}
+
+func GetTaskByID(id string) (models.Task, error) {
+	var task models.Task
+	objID, err := primitive.ObjectIDFromHex(id)
+	if err != nil {
+		return task, errors.New("invalid id format")
+	}
+
+	err = taskColl.FindOne(ctx, bson.M{"_id": objID}).Decode(&task)
+	if err == mongo.ErrNoDocuments {
+		return task, errors.New("task not found")
+	}
+	if err != nil {
+		return task, err
+	}
+	return task, nil
+}
+
+func CreateTask(title, description, dueDate, status string) (models.Task, error) {
+	if title == "" {
+		return models.Task{}, errors.New("title is required")
+	}
+	// set default status if not provided
+	if status == "" {
 		status = "pending"
 	}
 
 	task := models.Task{
-		ID:          nextID,
+		ID:          primitive.NewObjectID(),
 		Title:       title,
-		Description: desc,
-		DueDate:     due,
+		Description: description,
+		DueDate:     dueDate,
 		Status:      status,
 		CreatedAt:   time.Now(),
 		UpdatedAt:   time.Now(),
 	}
-	nextID++
-	tasks = append(tasks, task)
-	return task
+
+	_, err := taskColl.InsertOne(ctx, task)
+	if err != nil {
+		return models.Task{}, err
+	}
+	return task, nil
 }
 
-
-// Updates an existing task by ID
-func UpdateTask(id int, updates map[string]string) (models.Task, error) {
-	mu.Lock()
-	defer mu.Unlock()
-	for i, t := range tasks {
-		if t.ID == id {
-			if v, ok := updates["title"]; ok {
-				tasks[i].Title = v
-			}
-			if v, ok := updates["description"]; ok {
-				tasks[i].Description = v
-			}
-			if v, ok := updates["due_date"]; ok {
-				tasks[i].DueDate = v
-			}
-			if v, ok := updates["status"]; ok {
-				tasks[i].Status = v
-			}
-			tasks[i].UpdatedAt = time.Now()
-			return tasks[i], nil
-		}
+func UpdateTask(id string, updates bson.M) (models.Task, error) {
+	objID, err := primitive.ObjectIDFromHex(id)
+	if err != nil {
+		return models.Task{}, errors.New("invalid id format")
 	}
-	return models.Task{}, errors.New("task not found")
+
+	updates["updated_at"] = time.Now()
+
+	result := taskColl.FindOneAndUpdate(
+		ctx,
+		bson.M{"_id": objID},
+		bson.M{"$set": updates},
+		options.FindOneAndUpdate().SetReturnDocument(options.After),
+	)
+
+	var updatedTask models.Task
+	if err := result.Decode(&updatedTask); err != nil {
+		if err == mongo.ErrNoDocuments {
+			return updatedTask, errors.New("task not found")
+		}
+		return updatedTask, err
+	}
+	return updatedTask, nil
 }
 
-// Deletes a task by ID
-func DeleteTask(id int) error {
-	mu.Lock()
-	defer mu.Unlock()
-	for i, t := range tasks {
-		if t.ID == id {
-			tasks = append(tasks[:i], tasks[i+1:]...)
-			return nil
-		}
+func DeleteTask(id string) error {
+	objID, err := primitive.ObjectIDFromHex(id)
+	if err != nil {
+		return errors.New("invalid id format")
 	}
-	return errors.New("task not found")
+
+	result, err := taskColl.DeleteOne(ctx, bson.M{"_id": objID})
+	if err != nil {
+		return err
+	}
+	if result.DeletedCount == 0 {
+		return errors.New("task not found")
+	}
+	return nil
 }
